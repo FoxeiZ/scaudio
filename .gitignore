@@ -1,0 +1,39 @@
+# Python
+**/.venv/
+**/venv/
+**/__pycache__/
+**/.ruff_cache/
+.pytest_cache/
+.cache/
+*.pyc
+
+# Native C/C++ build artifacts
+*.so
+*.o
+*.a
+*.dll
+/build/
+/my_build/
+/output/
+
+# Audio captures, device dumps, and local configs
+*.wav
+*.pcm
+*.raw
+*.flac
+*.mp3
+/test_dumps/
+*.dump
+.env
+.python-version
+*.local.toml
+*.local.json
+
+# Documentation lives in its own git repository
+/.docs/
+
+# Ad-hoc scratch scripts and IDE local files
+/test.py
+/test_a.py
+/.vscode/settings.json
+/.vscode/tasks.json
