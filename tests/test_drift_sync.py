@@ -6,8 +6,10 @@ import socket
 
 import numpy as np
 
+from scaudio.broadcaster.audio_capture import WasapiDeviceInfo
 from scaudio.broadcaster.broadcaster import BroadcasterEngine
-from scaudio.common.protocol import encode_audio_packet, encode_control_json
+from scaudio.broadcaster.calibration import generate_log_chirp
+from scaudio.common.protocol import decode_control_json, encode_audio_packet, encode_control_json
 from scaudio.receiver.receiver import AudioStatsSnapshot, DriftServoPipeline, ReceiverApp
 
 
@@ -325,3 +327,89 @@ def test_underrun_recovery_burst_trims_overflow_to_target() -> None:
 
     assert backend.flush_count == flushes_after
     assert abs(err) < 480.0
+
+
+def test_broadcaster_resends_delay_on_calibrated_sink_reconnect() -> None:
+    """Verify a calibrated sink receives its saved delay_comp when it reconnects with hello."""
+    rx_ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx_ctrl.bind(("127.0.0.1", 0))
+    rx_ctrl.settimeout(1.0)
+    rx_port = int(rx_ctrl.getsockname()[1])
+
+    engine = BroadcasterEngine(audio_port=0, control_port=0)
+    try:
+        hello = encode_control_json({"cmd": "hello", "sink_id": "phone-a", "audio_port": 48100})
+        engine._handle_control_packet(hello, ("127.0.0.1", rx_port))
+        with engine._lock:
+            engine._cal_seq = 1
+            engine._cal_latencies["phone-a"] = 12_000.0
+            engine._sinks["phone-a"].delay_comp_samples = 4800
+
+        # simulate restarted receiver sending hello after reconnect
+        engine._handle_control_packet(hello, ("127.0.0.1", rx_port))
+        data, _ = rx_ctrl.recvfrom(4096)
+        msg = decode_control_json(data)
+        assert msg["cmd"] == "set_delay"
+        assert msg["delay_samples"] == 4800
+        assert msg["realign"] is True
+        assert msg["cal_id"] == 1
+    finally:
+        rx_ctrl.close()
+        engine.stop()
+
+
+def test_broadcaster_late_join_calibration_updates_only_faster_newcomer() -> None:
+    """Verify late-joining faster sink gets queued and calibrated without disturbing slower sink."""
+    rx_slow = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx_slow.bind(("127.0.0.1", 0))
+    rx_slow.settimeout(0.2)
+    rx_fast = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx_fast.bind(("127.0.0.1", 0))
+    rx_fast.settimeout(1.0)
+
+    engine = BroadcasterEngine(audio_port=0, control_port=0)
+    try:
+        engine._cal_mic_device = WasapiDeviceInfo(0, "Dummy Mic", 1, 0, 48_000, False)
+        engine._handle_control_packet(
+            encode_control_json({"cmd": "hello", "sink_id": "slow", "audio_port": 48100}),
+            ("127.0.0.1", int(rx_slow.getsockname()[1])),
+        )
+        with engine._lock:
+            engine._cal_seq = 1
+            engine._cal_latencies["slow"] = 16_000.0
+            engine._sinks["slow"].delay_comp_samples = 0
+
+        # late-joining faster sink registers after initial calibration
+        engine._handle_control_packet(
+            encode_control_json({"cmd": "hello", "sink_id": "fast-late", "audio_port": 48100}),
+            ("127.0.0.1", int(rx_fast.getsockname()[1])),
+        )
+        assert "fast-late" in engine._pending_cal_sinks
+
+        # feed synthetic calibration recording with a single chirp for fast-late at lag 12_000
+        sr = 48_000
+        lead = int(0.40 * sr)
+        slot = int(0.85 * sr)
+        chirp = generate_log_chirp(sr, duration_s=0.25, amplitude=0.5)
+        rec = np.zeros(int(1.6 * sr), dtype=np.float32)
+        chirp_pos = lead + 12_000
+        rec[chirp_pos : chirp_pos + chirp.size] = chirp
+
+        late_sink = [s for s in engine.list_sinks() if s.sink_id == "fast-late"]
+        engine._process_calibration_recording(rec, chirp, 0, late_sink, lead, slot, min_snr=8.0)
+
+        msg = decode_control_json(rx_fast.recvfrom(4096)[0])
+        assert msg["cmd"] == "set_delay"
+        assert abs(int(msg["delay_samples"]) - 4000) <= 2
+
+        # slower sink had unchanged delay_comp (0) and must not receive a duplicate set_delay
+        try:
+            rx_slow.recvfrom(4096)
+            slow_notified = True
+        except TimeoutError:
+            slow_notified = False
+        assert not slow_notified
+    finally:
+        rx_slow.close()
+        rx_fast.close()
+        engine.stop()

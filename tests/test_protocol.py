@@ -26,7 +26,7 @@ from scaudio.common.protocol import (
 
 def test_audio_packet_round_trip() -> None:
     """Verify PCM audio packet encode and decode preserve header and payload."""
-    pcm = bytes(range(256)) * 3 + bytes(192)  # 960 bytes = 240 stereo int16 frames
+    pcm = (bytes(range(256)) * 6)[: DEFAULT_PACKET_FRAMES * DEFAULT_CHANNELS * 2]
     raw = encode_audio_packet(
         channels=DEFAULT_CHANNELS,
         sample_rate=DEFAULT_SAMPLE_RATE,
@@ -35,6 +35,7 @@ def test_audio_packet_round_trip() -> None:
         frame_count=DEFAULT_PACKET_FRAMES,
         pcm_bytes=pcm,
     )
+    assert len(raw) <= 1472
     assert peek_packet_type(raw) == PTYPE_AUDIO_PCM
     pkt = decode_audio_packet(raw)
     assert pkt.channels == DEFAULT_CHANNELS

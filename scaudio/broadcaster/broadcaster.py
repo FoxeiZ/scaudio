@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import socket
 import threading
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 LOGGER = logging.getLogger("scaudio.broadcaster")
+_WMM_VIDEO_TOS = 0xA0  # DSCP CS5 / WMM AC_VI to prioritize real-time audio over background traffic
 
 
 class PcmChunkSource(Protocol):
@@ -137,6 +139,9 @@ class BroadcasterEngine:
         self._packet_frames = packet_frames
         self._audio_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._ctrl_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        with contextlib.suppress(OSError):
+            self._audio_sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, _WMM_VIDEO_TOS)
+            self._ctrl_sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, _WMM_VIDEO_TOS)
         self._ctrl_sock.bind(("", self._control_port))
         self._ctrl_sock.settimeout(0.2)
 
@@ -151,12 +156,18 @@ class BroadcasterEngine:
             )
 
         self._stop_event = threading.Event()
+        self._cal_wakeup = threading.Event()
         self._master_sample_idx = 0
         self._seq = 0
         self._cal_seq = 0
         self._cal_active = False
         self._cal_slots: list[_CalibrationSlot] = []
+        self._cal_mic_device: WasapiDeviceInfo | None = None
+        self._cal_delay_s = 1.5
+        self._cal_latencies: dict[str, float] = {}
+        self._pending_cal_sinks: set[str] = set()
         self._ctrl_thread: threading.Thread | None = None
+        self._cal_thread: threading.Thread | None = None
 
     @property
     def master_sample_idx(self) -> int:
@@ -173,9 +184,35 @@ class BroadcasterEngine:
         self._ctrl_thread.start()
         LOGGER.info("control listener bound on UDP port %d", self._control_port)
 
+    def enable_auto_calibration(
+        self,
+        mic_device: WasapiDeviceInfo,
+        cal_delay_s: float = 1.5,
+        *,
+        wait_timeout_s: float = 10.0,
+    ) -> None:
+        """Start background Stage A calibration for initial and late-joining sinks."""
+        with self._lock:
+            self._cal_mic_device = mic_device
+            self._cal_delay_s = max(0.5, cal_delay_s)
+        if self._cal_thread is not None:
+            self._cal_wakeup.set()
+            return
+        self._cal_thread = threading.Thread(
+            target=self._auto_calibration_loop,
+            args=(wait_timeout_s,),
+            name="scaudio-cal",
+            daemon=True,
+        )
+        self._cal_thread.start()
+
     def stop(self) -> None:
         """Signal shutdown and close sockets."""
         self._stop_event.set()
+        self._cal_wakeup.set()
+        if self._cal_thread is not None:
+            self._cal_thread.join(timeout=2.0)
+            self._cal_thread = None
         if self._ctrl_thread is not None:
             self._ctrl_thread.join(timeout=1.0)
             self._ctrl_thread = None
@@ -202,9 +239,16 @@ class BroadcasterEngine:
             payload["cal_id"] = cal_id
         pkt = encode_control_json(payload)
         for idx in range(3):
-            self._ctrl_sock.sendto(pkt, (sink.ip, sink.control_port))
-            if idx < 2:
-                time.sleep(0.03)
+            if self._stop_event.is_set():
+                return
+            try:
+                self._ctrl_sock.sendto(pkt, (sink.ip, sink.control_port))
+            except OSError:
+                if self._stop_event.is_set():
+                    return
+                raise
+            if idx < 2 and self._stop_event.wait(0.03):
+                return
         LOGGER.info(
             "sent set_delay=%d samples (%.2f ms) to %s (%s)",
             delay_samples,
@@ -319,9 +363,10 @@ class BroadcasterEngine:
         chirp_duration_s: float = 0.25,
         slot_spacing_s: float = 0.85,
         min_snr: float = 8.0,
+        target_sinks: list[SinkState] | None = None,
     ) -> dict[str, ChirpMatchResult]:
         """Inject time-slotted chirps per sink, record USB mic, and push delay compensation."""
-        sinks = self.list_sinks()
+        sinks = self.list_sinks() if target_sinks is None else list(target_sinks)
         if not sinks:
             msg = "no sinks registered for calibration"
             raise RuntimeError(msg)
@@ -336,6 +381,7 @@ class BroadcasterEngine:
         recorder.open_and_prime()
         try:
             with self._lock:
+                self._cal_mic_device = mic_device
                 mic_start_idx = self._master_sample_idx
                 self._cal_slots = [
                     _CalibrationSlot(
@@ -358,6 +404,54 @@ class BroadcasterEngine:
             recording, ref_chirp, mic_start_idx, sinks, lead_frames, slot_frames, min_snr
         )
 
+    def _auto_calibration_loop(self, wait_timeout_s: float) -> None:
+        deadline = time.monotonic() + wait_timeout_s
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            sinks = self.list_sinks()
+            if sinks and all(bool(s.last_telemetry) for s in sinks):
+                break
+            self._stop_event.wait(0.2)
+
+        if self._stop_event.wait(self._cal_delay_s):
+            return
+
+        with self._lock:
+            mic_dev = self._cal_mic_device
+        if mic_dev is not None and self.list_sinks():
+            self.run_stage_a_calibration(mic_dev)
+
+        while not self._stop_event.is_set():
+            self._cal_wakeup.wait(timeout=0.5)
+            self._cal_wakeup.clear()
+            if self._stop_event.is_set():
+                break
+            self._run_pending_late_join_calibration()
+
+    def _run_pending_late_join_calibration(self) -> None:
+        with self._lock:
+            mic_dev = self._cal_mic_device
+            pending_ids = {
+                sid for sid in self._pending_cal_sinks if sid in self._sinks and sid not in self._cal_latencies
+            }
+        if mic_dev is None or not pending_ids:
+            return
+
+        # allow late-joining receiver time to open AAudio and emit telemetry before chirping
+        telem_deadline = time.monotonic() + 3.0
+        while not self._stop_event.is_set() and time.monotonic() < telem_deadline:
+            sinks_now = {s.sink_id: s for s in self.list_sinks()}
+            if all(sid in sinks_now and bool(sinks_now[sid].last_telemetry) for sid in pending_ids):
+                break
+            self._stop_event.wait(0.2)
+
+        if self._stop_event.wait(0.4):
+            return
+
+        targets = [s for s in self.list_sinks() if s.sink_id in pending_ids]
+        if targets:
+            LOGGER.info("running late-join calibration for %s", ", ".join(s.sink_id for s in targets))
+            self.run_stage_a_calibration(mic_dev, target_sinks=targets)
+
     def _process_calibration_recording(
         self,
         recording: NDArray[np.float32],
@@ -370,7 +464,7 @@ class BroadcasterEngine:
     ) -> dict[str, ChirpMatchResult]:
         del mic_start_idx
         results: dict[str, ChirpMatchResult] = {}
-        latencies: dict[str, float] = {}
+        new_latencies: dict[str, float] = {}
         for i, sink in enumerate(sinks):
             sched_offset = lead_frames + i * slot_frames
             win_start = max(0, sched_offset - int(0.02 * self._sample_rate))
@@ -391,7 +485,7 @@ class BroadcasterEngine:
                     sink.sink_id,
                 )
             else:
-                latencies[sink.sink_id] = latency_samples
+                new_latencies[sink.sink_id] = latency_samples
             LOGGER.info(
                 "calibration sink=%s lag=%.2f ms (%.1f samples) snr=%.2f",
                 sink.sink_id,
@@ -400,14 +494,27 @@ class BroadcasterEngine:
                 match.snr,
             )
 
-        self._cal_seq += 1
-        cal_id = self._cal_seq
-        comps = compute_delay_compensations(latencies)
-        for sink in sinks:
-            if sink.sink_id in comps:
+        target_ids = {sink.sink_id for sink in sinks}
+        with self._lock:
+            self._pending_cal_sinks.difference_update(target_ids)
+            self._cal_latencies.update(new_latencies)
+            merged_latencies = dict(self._cal_latencies)
+            self._cal_seq += 1
+            cal_id = self._cal_seq
+
+        comps = compute_delay_compensations(merged_latencies)
+        to_notify: list[tuple[SinkState, int]] = []
+        with self._lock:
+            for sink in self._sinks.values():
+                if sink.sink_id not in comps:
+                    continue
                 comp = comps[sink.sink_id]
-                sink.delay_comp_samples = comp
-                self.send_delay_compensation(sink, comp, cal_id=cal_id)
+                if sink.sink_id in target_ids or comp != sink.delay_comp_samples:
+                    sink.delay_comp_samples = comp
+                    to_notify.append((sink, comp))
+
+        for sink, comp in to_notify:
+            self.send_delay_compensation(sink, comp, cal_id=cal_id)
         return results
 
     def _control_loop(self) -> None:
@@ -445,6 +552,8 @@ class BroadcasterEngine:
         sink_id = str(msg.get("sink_id", addr[0]))
         raw_audio_port = msg.get("audio_port", self._audio_port)
         audio_port = int(raw_audio_port) if isinstance(raw_audio_port, (int, float, str)) else self._audio_port
+        resend_target: tuple[SinkState, int, int] | None = None
+        wake_cal = False
         with self._lock:
             existing = self._sinks.get(sink_id)
             if existing is None:
@@ -456,18 +565,46 @@ class BroadcasterEngine:
                         self._sinks[sink_id] = existing
                         break
             if existing is None:
-                self._sinks[sink_id] = SinkState(
+                target_sink = SinkState(
                     sink_id=sink_id,
                     ip=addr[0],
                     audio_port=audio_port,
                     control_port=addr[1],
                 )
+                self._sinks[sink_id] = target_sink
                 LOGGER.info("registered sink %s at %s:%d (ctrl=%d)", sink_id, addr[0], audio_port, addr[1])
             else:
                 existing.ip = addr[0]
                 existing.audio_port = audio_port
                 existing.control_port = addr[1]
                 existing.last_seen_ns = time.perf_counter_ns()
+                target_sink = existing
+
+            if self._cal_seq > 0:
+                if target_sink.sink_id in self._cal_latencies:
+                    snapshot = SinkState(
+                        sink_id=target_sink.sink_id,
+                        ip=target_sink.ip,
+                        audio_port=target_sink.audio_port,
+                        control_port=target_sink.control_port,
+                        delay_comp_samples=target_sink.delay_comp_samples,
+                    )
+                    resend_target = (snapshot, target_sink.delay_comp_samples, self._cal_seq)
+                elif self._cal_mic_device is not None:
+                    self._pending_cal_sinks.add(target_sink.sink_id)
+                    wake_cal = True
+
+        if resend_target is not None:
+            snap, delay_comp, cal_id = resend_target
+            threading.Thread(
+                target=self.send_delay_compensation,
+                args=(snap, delay_comp),
+                kwargs={"realign": True, "cal_id": cal_id},
+                name=f"scaudio-resend-{snap.sink_id}",
+                daemon=True,
+            ).start()
+        if wake_cal:
+            self._cal_wakeup.set()
 
     def _log_sink_summary(self) -> None:
         for sink in self.list_sinks():

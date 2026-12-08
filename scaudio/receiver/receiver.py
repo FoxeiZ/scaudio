@@ -214,7 +214,7 @@ class DriftServoPipeline:
         kp_ppm_per_frame: float = 4.0,
         ki_ppm_per_frame_s: float = 0.6,
         max_ppm: float = 150.0,
-        err_window_samples: int = 20,
+        err_window_samples: int = 40,
         warmup_packets: int = 10,
     ) -> None:
         self._backend = backend
@@ -423,7 +423,7 @@ class DriftServoPipeline:
         self._err_window.append(error_frames)
         filtered_err = sum(self._err_window) / float(len(self._err_window))
 
-        drift_reset_limit = max(960.0, 0.5 * float(self.target_buffer_frames))
+        drift_reset_limit = max(1440.0, 0.75 * float(self.target_buffer_frames))
         if len(self._err_window) >= self._err_window_size and abs(filtered_err) > drift_reset_limit:
             LOGGER.warning("sustained buffer drift (%.1f frames), resetting clock origin and realigning", filtered_err)
             self._reset_stream_state()

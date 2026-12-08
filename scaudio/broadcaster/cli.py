@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import argparse
 import logging
-import threading
-import time
 
 from scaudio.broadcaster.audio_capture import AudioCaptureSource, find_wasapi_device, list_wasapi_devices
 from scaudio.broadcaster.broadcaster import BroadcasterEngine, SineToneSource
-from scaudio.common.protocol import DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT
+from scaudio.common.protocol import DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT, DEFAULT_PACKET_FRAMES
 
 
 def configure_logging(verbose: bool) -> None:
@@ -50,30 +48,15 @@ def _cmd_devices() -> int:
 def _run_stream(
     args: argparse.Namespace, engine: BroadcasterEngine, source: AudioCaptureSource | SineToneSource
 ) -> int:
-    cal_thread: threading.Thread | None = None
     if args.calibrate:
         mic_dev = find_wasapi_device(args.mic, loopback=False, require_input=True)
-
-        def _cal_worker() -> None:
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
-                sinks = engine.list_sinks()
-                if sinks and all(bool(s.last_telemetry) for s in sinks):
-                    break
-                time.sleep(0.2)
-            time.sleep(max(0.5, float(args.cal_delay)))
-            engine.run_stage_a_calibration(mic_dev)
-
-        cal_thread = threading.Thread(target=_cal_worker, name="scaudio-cal", daemon=True)
-        cal_thread.start()
+        engine.enable_auto_calibration(mic_dev, cal_delay_s=float(args.cal_delay))
 
     try:
         engine.run_stream_loop(source, duration_s=args.duration)
     except KeyboardInterrupt:
         logging.getLogger("scaudio.cli").info("interrupted by user")
     finally:
-        if cal_thread is not None:
-            cal_thread.join(timeout=2.0)
         if isinstance(source, AudioCaptureSource):
             source.stop()
         engine.stop()
@@ -97,6 +80,12 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--calibrate", action="store_true", help="run Stage A chirp calibration after startup")
         cmd.add_argument("--cal-delay", type=float, default=1.5, help="seconds to wait before calibration")
         cmd.add_argument("--mic", default="USB Condenser", help="USB microphone name substring or index")
+        cmd.add_argument(
+            "--packet-frames",
+            type=int,
+            default=DEFAULT_PACKET_FRAMES,
+            help="frames per UDP audio packet (default: 360 = 7.5 ms)",
+        )
         if name == "stream":
             cmd.add_argument("--source", required=True, help="WASAPI source device substring or index")
             cmd.add_argument("--loopback", action="store_true", help="capture an output device in loopback mode")
@@ -114,18 +103,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "devices":
         return _cmd_devices()
 
+    packet_frames = max(60, min(360, int(args.packet_frames)))
     sinks = _parse_sinks(list(args.sinks))
     engine = BroadcasterEngine(
         initial_sinks=sinks,
         audio_port=int(args.audio_port),
         control_port=int(args.control_port),
+        packet_frames=packet_frames,
     )
     if args.command == "test-tone":
-        source = SineToneSource(freq_hz=float(args.freq))
+        source = SineToneSource(freq_hz=float(args.freq), packet_frames=packet_frames)
         return _run_stream(args, engine, source)
 
     dev = find_wasapi_device(str(args.source), loopback=bool(args.loopback), require_input=True)
-    cap_source = AudioCaptureSource(dev)
+    cap_source = AudioCaptureSource(dev, packet_frames=packet_frames)
     cap_source.start()
     return _run_stream(args, engine, cap_source)
 

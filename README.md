@@ -109,7 +109,7 @@ Supported receiver options:
 
 | Component | Module | Details |
 | :--- | :--- | :--- |
-| **Protocol** | [scaudio/common/protocol.py](scaudio/common/protocol.py) | `SCAU` v1 UDP framing (`48000 Hz`, `2 ch`, `240` frames / `5 ms` PCM = `986 B` total datagram to avoid IP fragmentation) |
+| **Protocol** | [scaudio/common/protocol.py](scaudio/common/protocol.py) | `SCAU` v1 UDP framing (`48000 Hz`, `2 ch`, `360` frames / `7.5 ms` PCM = `1466 B` total datagram, fits 1500 B MTU) |
 | **Capture** | [scaudio/broadcaster/audio_capture.py](scaudio/broadcaster/audio_capture.py) | Wall-clock `5 ms` `FramePacer` (advances `master_sample_idx` across host stalls) and pre-primed `MicRecorder` |
 | **Broadcaster** | [scaudio/broadcaster/broadcaster.py](scaudio/broadcaster/broadcaster.py) | Multi-sink UDP fan-out, firewall-punching `CTRL_PING`, Stage A chirp slot scheduler, static-sink `hello` deduplication |
 | **Calibration** | [scaudio/broadcaster/calibration.py](scaudio/broadcaster/calibration.py) | Tapered log-chirp generator and FFT cross-correlation lag estimator |
