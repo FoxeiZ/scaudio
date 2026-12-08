@@ -194,6 +194,15 @@ class CtypesAAudioBackend:
             self._ctx = 0
 
 
+def _trim_leading_frames(pcm_bytes: bytes, frame_count: int, overlap: int) -> tuple[bytes, int]:
+    if overlap <= 0:
+        return (pcm_bytes, frame_count)
+    if overlap >= frame_count:
+        return (b"", 0)
+    channels = len(pcm_bytes) // (frame_count * 2)
+    return (pcm_bytes[overlap * channels * 2 :], frame_count - overlap)
+
+
 class DriftServoPipeline:
     """Stage B jitter-buffer manager and PI clock-drift feedback loop."""
 
@@ -267,16 +276,23 @@ class DriftServoPipeline:
             self._realign_requested = True
         LOGGER.info("updated delay_comp=%d frames (target=%d frames)", clamped, self.target_buffer_frames)
 
+    def _is_discontinuity(self, master_sample_idx: int, rx_now_ns: int, prev_packet_ns: int) -> tuple[bool, int, int]:
+        stall_ns = rx_now_ns - prev_packet_ns if prev_packet_ns > 0 else 0
+        target_ns = round(self.target_buffer_frames * 1_000_000_000 / self._sample_rate)
+        stall_limit_ns = max(600_000_000, target_ns + 300_000_000)
+        assert self._written_master_end is not None
+        gap = master_sample_idx - self._written_master_end
+        gap_limit = max(self.target_buffer_frames, 2400)
+        is_disc = stall_ns > stall_limit_ns or gap > gap_limit or gap < -2400
+        return (is_disc, gap, stall_ns)
+
     def on_audio_packet(self, master_sample_idx: int, frame_count: int, pcm_bytes: bytes, rx_now_ns: int) -> None:
         """Ingest one UDP PCM packet, update clock-origin estimate, and push into audio backend."""
         prev_packet_ns = self._last_packet_ns
         self._last_packet_ns = rx_now_ns
         if self._written_master_end is not None and not self._realign_requested:
-            stall_ns = rx_now_ns - prev_packet_ns if prev_packet_ns > 0 else 0
-            stall_limit_ns = max(250_000_000, round(self.target_buffer_frames * 1_000_000_000 / self._sample_rate))
-            gap = master_sample_idx - self._written_master_end
-            gap_limit = max(self.target_buffer_frames, 2400)
-            if stall_ns > stall_limit_ns or gap > gap_limit or gap < -2400:
+            is_disc, gap, stall_ns = self._is_discontinuity(master_sample_idx, rx_now_ns, prev_packet_ns)
+            if is_disc:
                 LOGGER.warning(
                     "stream discontinuity (gap=%d frames, stall=%.1f ms), resetting clock origin and realigning",
                     gap,
@@ -300,15 +316,78 @@ class DriftServoPipeline:
             self._written_master_end += gap
         elif gap < 0:
             # drop duplicate or already-written leading frames
-            overlap = -gap
-            if overlap >= frame_count:
+            pcm_bytes, frame_count = _trim_leading_frames(pcm_bytes, frame_count, -gap)
+            if frame_count <= 0:
                 return
-            channels = len(pcm_bytes) // (frame_count * 2)
-            pcm_bytes = pcm_bytes[overlap * channels * 2 :]
-            frame_count -= overlap
 
         accepted = self._backend.write_i16(pcm_bytes, frame_count)
         self._written_master_end += accepted
+
+    def on_audio_burst(self, packets: list[tuple[int, int, bytes]], rx_now_ns: int) -> None:
+        """Ingest a drained burst of UDP audio packets without stacking stale prefill."""
+        if not packets:
+            return
+        if len(packets) == 1:
+            m_idx, fcount, pcm = packets[0]
+            self.on_audio_packet(m_idx, fcount, pcm, rx_now_ns)
+            return
+
+        if self._written_master_end is None or self._realign_requested:
+            # only anchor alignment on the newest packet so older queued packets never overfill prefill
+            m_idx, fcount, pcm = packets[-1]
+            self.on_audio_packet(m_idx, fcount, pcm, rx_now_ns)
+            return
+
+        prev_packet_ns = self._last_packet_ns
+        is_disc, gap, stall_ns = self._is_discontinuity(packets[0][0], rx_now_ns, prev_packet_ns)
+        if is_disc:
+            LOGGER.warning(
+                "stream discontinuity (gap=%d frames, stall=%.1f ms), resetting clock origin and realigning",
+                gap,
+                stall_ns / 1_000_000.0,
+            )
+            self._reset_stream_state()
+            m_idx, fcount, pcm = packets[-1]
+            self.on_audio_packet(m_idx, fcount, pcm, rx_now_ns)
+            return
+
+        queued_now = self._backend.get_stats().ring_queued_frames
+        end_idx = packets[-1][0] + packets[-1][1]
+        burst_span = max(0, end_idx - self._written_master_end)
+        overflow_tol = max(1920, round(0.25 * float(self.target_buffer_frames)))
+        if (queued_now + burst_span) > (self.target_buffer_frames + overflow_tol):
+            self._realign_burst_window(packets, rx_now_ns)
+            return
+
+        for m_idx, fcount, pcm in packets:
+            self.on_audio_packet(m_idx, fcount, pcm, rx_now_ns)
+
+    def _realign_burst_window(self, packets: list[tuple[int, int, bytes]], rx_now_ns: int) -> None:
+        end_idx = packets[-1][0] + packets[-1][1]
+        window_start = end_idx - self.target_buffer_frames
+        kept = [pkt for pkt in packets if pkt[0] >= window_start]
+        if not kept:
+            kept = [packets[-1]]
+
+        self._last_packet_ns = rx_now_ns
+        self._update_clock_origin(end_idx, rx_now_ns)
+        self._backend.flush()
+        self._err_window.clear()
+        self._integral_ppm = 0.0
+        self._last_ppm = 0.0
+        self._backend.set_rate_ppm(0.0)
+        self._realign_requested = False
+
+        cursor = window_start
+        for m_idx, fcount, pcm in kept:
+            if m_idx > cursor:
+                cursor += self._backend.write_zeros(m_idx - cursor)
+            slice_pcm, slice_frames = _trim_leading_frames(pcm, fcount, max(0, cursor - m_idx))
+            if slice_frames > 0:
+                cursor += self._backend.write_i16(slice_pcm, slice_frames)
+
+        self._written_master_end = cursor
+        self._underrun_baseline = self._backend.get_stats().underrun_frames
 
     def _reset_stream_state(self) -> None:
         self._backend.flush()
@@ -470,7 +549,9 @@ class ReceiverApp:
             data, addr = self._audio_sock.recvfrom(4096)
         except (TimeoutError, OSError):
             return 0
-        self._handle_audio_datagram(data, addr)
+
+        packets: list[tuple[int, int, bytes]] = []
+        self._collect_audio_datagram(data, addr, packets)
         drained = 1
 
         # drain any queued burst packets before step_servo evaluates ring depth
@@ -481,21 +562,29 @@ class ReceiverApp:
                     data, addr = self._audio_sock.recvfrom(4096)
                 except (BlockingIOError, TimeoutError, OSError):
                     break
-                self._handle_audio_datagram(data, addr)
+                self._collect_audio_datagram(data, addr, packets)
                 drained += 1
         finally:
             with contextlib.suppress(OSError):
                 self._audio_sock.settimeout(_UDP_POLL_TIMEOUT_S)
-        return drained
 
-    def _handle_audio_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        if packets:
+            self._servo.on_audio_burst(packets, time.monotonic_ns())
+        return len(packets)
+
+    def _collect_audio_datagram(
+        self,
+        data: bytes,
+        addr: tuple[str, int],
+        out_packets: list[tuple[int, int, bytes]],
+    ) -> None:
         if self._broadcaster_ip is None:
             self._broadcaster_ip = addr[0]
             self._send_hello(addr[0])
         if peek_packet_type(data) != PTYPE_AUDIO_PCM:
             return
         pkt = decode_audio_packet(data)
-        self._servo.on_audio_packet(pkt.master_sample_idx, pkt.frame_count, pkt.pcm_bytes, time.monotonic_ns())
+        out_packets.append((pkt.master_sample_idx, pkt.frame_count, pkt.pcm_bytes))
 
     def _control_loop(self) -> None:
         while not self._stop_event.is_set():

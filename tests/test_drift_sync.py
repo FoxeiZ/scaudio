@@ -253,3 +253,75 @@ def test_receiver_poll_drains_queued_udp_burst() -> None:
     finally:
         tx.close()
         app.stop()
+
+
+def test_realign_with_queued_burst_does_not_overfill_ring() -> None:
+    """Verify realigning while a multi-packet burst is queued targets exact buffer depth."""
+    backend = FakeAudioBackend(frames_per_burst=256, hw_queued_frames=512)
+    servo = DriftServoPipeline(backend, base_buffer_ms=35.0, warmup_packets=1)
+    pcm = b"\x00" * (240 * 2 * 2)
+
+    now_ns = 1_000_000_000
+    servo.on_audio_packet(0, 240, pcm, now_ns)
+    servo.set_delay_compensation(8633, force_realign=True, cal_id=1)  # target = 10313
+
+    # simulate a 60-packet (300 ms) queued burst arriving right after realignment is requested
+    burst = [(240 + i * 240, 240, pcm) for i in range(60)]
+    now_ns += 300_000_000
+    servo.on_audio_burst(burst, now_ns)
+
+    assert backend.get_stats().ring_queued_frames == servo.target_buffer_frames
+
+    # subsequent steady packets must stay near zero drift error without cascading resets
+    flushes_after = backend.flush_count
+    master_idx = 240 + 60 * 240
+    err = 0.0
+    for step in range(40):
+        backend.advance_time(0.005)
+        now_ns += 5_000_000
+        servo.on_audio_packet(master_idx, 240, pcm, now_ns)
+        master_idx += 240
+        if step % 10 == 0:
+            err, _ = servo.step_servo(now_ns)
+
+    assert backend.flush_count == flushes_after
+    assert abs(err) < 480.0
+
+
+def test_underrun_recovery_burst_trims_overflow_to_target() -> None:
+    """Verify a 400 ms stall burst trims late packets instead of triggering sustained drift resets."""
+    backend = FakeAudioBackend(frames_per_burst=256, hw_queued_frames=512)
+    servo = DriftServoPipeline(backend, base_buffer_ms=35.0, warmup_packets=1)
+    servo.set_delay_compensation(8633, force_realign=True, cal_id=1)  # target = 10313
+    pcm = b"\x00" * (240 * 2 * 2)
+
+    now_ns = 1_000_000_000
+    master_idx = 0
+    for _ in range(25):
+        servo.on_audio_packet(master_idx, 240, pcm, now_ns)
+        master_idx += 240
+        backend.advance_time(0.005)
+        now_ns += 5_000_000
+        servo.step_servo(now_ns)
+
+    # simulate 400 ms Wi-Fi burst pause (< 600 ms stall limit): ring drains and 80 packets queue up
+    backend.advance_time(0.400)
+    now_ns += 400_000_000
+    burst = [(master_idx + i * 240, 240, pcm) for i in range(80)]
+    master_idx += 80 * 240
+    servo.on_audio_burst(burst, now_ns)
+
+    assert abs(backend.get_stats().ring_queued_frames - servo.target_buffer_frames) <= 240
+
+    flushes_after = backend.flush_count
+    err = 0.0
+    for step in range(40):
+        backend.advance_time(0.005)
+        now_ns += 5_000_000
+        servo.on_audio_packet(master_idx, 240, pcm, now_ns)
+        master_idx += 240
+        if step % 10 == 0:
+            err, _ = servo.step_servo(now_ns)
+
+    assert backend.flush_count == flushes_after
+    assert abs(err) < 480.0
