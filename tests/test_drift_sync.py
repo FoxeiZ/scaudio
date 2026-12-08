@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import socket
+
 import numpy as np
 
 from scaudio.broadcaster.broadcaster import BroadcasterEngine
-from scaudio.common.protocol import encode_control_json
-from scaudio.receiver.receiver import AudioStatsSnapshot, DriftServoPipeline
+from scaudio.common.protocol import encode_audio_packet, encode_control_json
+from scaudio.receiver.receiver import AudioStatsSnapshot, DriftServoPipeline, ReceiverApp
 
 
 class FakeAudioBackend:
@@ -226,3 +228,28 @@ def test_broadcaster_deduplicates_static_sink_on_hello() -> None:
         assert sinks[0].sink_id == "m2101k6g"
     finally:
         engine.stop()
+
+
+def test_receiver_poll_drains_queued_udp_burst() -> None:
+    """Verify _poll_audio_packet drains multiple queued burst packets in one tick."""
+    backend = FakeAudioBackend()
+    app = ReceiverApp(
+        sink_id="test-rx",
+        backend=backend,
+        audio_port=0,
+        control_port=0,
+        broadcaster_ip="127.0.0.1",
+    )
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        audio_port = int(app._audio_sock.getsockname()[1])
+        pcm = b"\x00" * (240 * 2 * 2)
+        for seq in range(15):
+            pkt = encode_audio_packet(2, 48_000, seq * 240, seq, 240, pcm)
+            tx.sendto(pkt, ("127.0.0.1", audio_port))
+
+        drained = app._poll_audio_packet()
+        assert drained == 15
+    finally:
+        tx.close()
+        app.stop()

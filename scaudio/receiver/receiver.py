@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import logging
 import socket
@@ -30,6 +31,9 @@ from scaudio.common.protocol import (
 )
 
 LOGGER = logging.getLogger("scaudio.receiver")
+_UDP_RCVBUF_BYTES = 2 * 1024 * 1024
+_UDP_POLL_TIMEOUT_S = 0.05
+_MAX_BURST_DRAIN_PACKETS = 128
 
 
 class ScAudioStats(ctypes.Structure):
@@ -340,7 +344,8 @@ class DriftServoPipeline:
         self._err_window.append(error_frames)
         filtered_err = sum(self._err_window) / float(len(self._err_window))
 
-        if len(self._err_window) >= self._err_window_size and abs(filtered_err) > 960.0:
+        drift_reset_limit = max(960.0, 0.5 * float(self.target_buffer_frames))
+        if len(self._err_window) >= self._err_window_size and abs(filtered_err) > drift_reset_limit:
             LOGGER.warning("sustained buffer drift (%.1f frames), resetting clock origin and realigning", filtered_err)
             self._reset_stream_state()
             return (0.0, 0.0)
@@ -404,12 +409,19 @@ class ReceiverApp:
         self._servo = DriftServoPipeline(backend, base_buffer_ms=base_buffer_ms)
 
         self._audio_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._audio_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _UDP_RCVBUF_BYTES)
+        except OSError as exc:
+            LOGGER.warning("failed to set SO_RCVBUF=%d: %s", _UDP_RCVBUF_BYTES, exc)
+        else:
+            actual_rcvbuf = self._audio_sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+            LOGGER.info("audio UDP SO_RCVBUF=%d bytes", actual_rcvbuf)
         self._audio_sock.bind(("", self._audio_port))
-        self._audio_sock.settimeout(0.05)
+        self._audio_sock.settimeout(_UDP_POLL_TIMEOUT_S)
 
         self._ctrl_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._ctrl_sock.bind(("", self._control_port))
-        self._ctrl_sock.settimeout(0.05)
+        self._ctrl_sock.settimeout(_UDP_POLL_TIMEOUT_S)
 
         self._stop_event = threading.Event()
         self._ctrl_thread: threading.Thread | None = None
@@ -453,13 +465,30 @@ class ReceiverApp:
         self._backend.close()
         LOGGER.info("receiver stopped")
 
-    def _poll_audio_packet(self) -> None:
+    def _poll_audio_packet(self) -> int:
         try:
             data, addr = self._audio_sock.recvfrom(4096)
-        except TimeoutError:
-            return
-        except OSError:
-            return
+        except (TimeoutError, OSError):
+            return 0
+        self._handle_audio_datagram(data, addr)
+        drained = 1
+
+        # drain any queued burst packets before step_servo evaluates ring depth
+        self._audio_sock.settimeout(0.0)
+        try:
+            while drained < _MAX_BURST_DRAIN_PACKETS and not self._stop_event.is_set():
+                try:
+                    data, addr = self._audio_sock.recvfrom(4096)
+                except (BlockingIOError, TimeoutError, OSError):
+                    break
+                self._handle_audio_datagram(data, addr)
+                drained += 1
+        finally:
+            with contextlib.suppress(OSError):
+                self._audio_sock.settimeout(_UDP_POLL_TIMEOUT_S)
+        return drained
+
+    def _handle_audio_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         if self._broadcaster_ip is None:
             self._broadcaster_ip = addr[0]
             self._send_hello(addr[0])
