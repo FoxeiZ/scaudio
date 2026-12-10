@@ -99,6 +99,7 @@ Supported receiver options:
 - `--broadcaster`: Optional host IP for automatic `hello` registration.
 - `--audio-port` / `--control-port`: UDP ports (defaults: `48100` / `48101`).
 - `--buffer-ms`: Minimum ring buffer target in ms (floored at `2.5 * frames_per_burst`).
+- `--perf-mode`: AAudio performance mode (`low-latency`, `normal`, or `power-saving`; `normal`/`power-saving` lower HAL/CPU wakeups at slightly higher hardware latency that Stage A can compensate).
 - `--duration`: Optional run duration in seconds.
 - `--lib`: Path to compiled `aaudio_bridge.so`.
 

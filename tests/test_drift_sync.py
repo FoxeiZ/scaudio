@@ -10,7 +10,7 @@ from scaudio.broadcaster.audio_capture import WasapiDeviceInfo
 from scaudio.broadcaster.broadcaster import BroadcasterEngine
 from scaudio.broadcaster.calibration import generate_log_chirp
 from scaudio.common.protocol import decode_control_json, encode_audio_packet, encode_control_json
-from scaudio.receiver.receiver import AudioStatsSnapshot, DriftServoPipeline, ReceiverApp
+from scaudio.receiver.receiver import AudioStatsSnapshot, DriftServoPipeline, ReceiverApp, build_parser
 
 
 class FakeAudioBackend:
@@ -413,3 +413,11 @@ def test_broadcaster_late_join_calibration_updates_only_faster_newcomer() -> Non
         rx_slow.close()
         rx_fast.close()
         engine.stop()
+
+
+def test_receiver_cli_parses_perf_mode() -> None:
+    """Verify receiver CLI parses AAudio performance mode options."""
+    parser = build_parser()
+    assert parser.parse_args([]).perf_mode == "low-latency"
+    assert parser.parse_args(["--perf-mode", "normal"]).perf_mode == "normal"
+    assert parser.parse_args(["--perf-mode", "power-saving"]).perf_mode == "power-saving"

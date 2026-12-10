@@ -8,6 +8,9 @@
 
 #define MAX_CHANNELS 2
 #define RING_SAFETY_MARGIN 4U
+#define SC_PERF_NONE 0
+#define SC_PERF_POWER_SAVING 1
+#define SC_PERF_LOW_LATENCY 2
 
 typedef struct {
     int64_t frames_read;
@@ -58,16 +61,17 @@ static uint32_t next_pow2(uint32_t v)
 
 static inline float hermite_sample(const float *ring, uint32_t mask, int32_t ch, int32_t nch, uint64_t idx, double t)
 {
+    float ft = (float)t;
     float y0 = ring[((idx - 1U) & mask) * (uint32_t)nch + (uint32_t)ch];
     float y1 = ring[(idx & mask) * (uint32_t)nch + (uint32_t)ch];
     float y2 = ring[((idx + 1U) & mask) * (uint32_t)nch + (uint32_t)ch];
     float y3 = ring[((idx + 2U) & mask) * (uint32_t)nch + (uint32_t)ch];
 
-    double c0 = y1;
-    double c1 = 0.5 * (y2 - y0);
-    double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-    return (float)(((c3 * t + c2) * t + c1) * t + c0);
+    float c0 = y1;
+    float c1 = 0.5f * (y2 - y0);
+    float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * ft + c2) * ft + c1) * ft + c0;
 }
 
 static aaudio_data_callback_result_t on_audio_data(
@@ -97,6 +101,29 @@ static aaudio_data_callback_result_t on_audio_data(
     double step = ctx->base_ratio * (1.0 + (double)ppm_x1000 * 1e-9);
     uint64_t idx = rp;
     uint64_t underruns = 0;
+
+    if (ppm_x1000 == 0 && ctx->base_ratio == 1.0 && ctx->frac_pos == 0.0) {
+        for (int32_t f = 0; f < num_frames; ++f) {
+            uint64_t avail = (wp > idx) ? (wp - idx) : 0U;
+            if (avail == 0U) {
+                for (int32_t ch = 0; ch < nch; ++ch) {
+                    out[f * nch + ch] = 0.0f;
+                }
+                underruns++;
+                continue;
+            }
+            uint32_t slot = (uint32_t)(idx & ctx->ring_mask);
+            for (int32_t ch = 0; ch < nch; ++ch) {
+                out[f * nch + ch] = ctx->ring[slot * (uint32_t)nch + (uint32_t)ch];
+            }
+            idx++;
+        }
+        atomic_store_explicit(&ctx->read_pos, idx, memory_order_release);
+        if (underruns > 0U) {
+            atomic_fetch_add_explicit(&ctx->underrun_frames, underruns, memory_order_relaxed);
+        }
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
 
     for (int32_t f = 0; f < num_frames; ++f) {
         uint64_t avail = (wp > idx) ? (wp - idx) : 0U;
@@ -142,11 +169,23 @@ static void on_audio_error(AAudioStream *stream, void *user_data, aaudio_result_
     atomic_store_explicit(&ctx->last_error, (int32_t)error, memory_order_release);
 }
 
+static aaudio_performance_mode_t map_perf_mode(int32_t perf_mode)
+{
+    if (perf_mode == SC_PERF_NONE) {
+        return AAUDIO_PERFORMANCE_MODE_NONE;
+    }
+    if (perf_mode == SC_PERF_POWER_SAVING) {
+        return AAUDIO_PERFORMANCE_MODE_POWER_SAVING;
+    }
+    return AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
+}
+
 static aaudio_result_t open_aaudio_stream(
     ScAudioCtx *ctx,
     int32_t sample_rate,
     int32_t channels,
-    aaudio_sharing_mode_t sharing_mode)
+    aaudio_sharing_mode_t sharing_mode,
+    aaudio_performance_mode_t perf_mode)
 {
     AAudioStreamBuilder *builder = NULL;
     aaudio_result_t res = AAudio_createStreamBuilder(&builder);
@@ -158,7 +197,7 @@ static aaudio_result_t open_aaudio_stream(
     AAudioStreamBuilder_setSampleRate(builder, sample_rate);
     AAudioStreamBuilder_setChannelCount(builder, channels);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setPerformanceMode(builder, perf_mode);
     AAudioStreamBuilder_setSharingMode(builder, sharing_mode);
     AAudioStreamBuilder_setDataCallback(builder, on_audio_data, ctx);
     AAudioStreamBuilder_setErrorCallback(builder, on_audio_error, ctx);
@@ -168,7 +207,7 @@ static aaudio_result_t open_aaudio_stream(
     return res;
 }
 
-ScAudioCtx *sc_audio_open(int32_t sample_rate, int32_t channels, uint32_t min_ring_frames)
+ScAudioCtx *sc_audio_open_ex(int32_t sample_rate, int32_t channels, uint32_t min_ring_frames, int32_t perf_mode)
 {
     if (channels <= 0 || channels > MAX_CHANNELS || sample_rate <= 0) {
         return NULL;
@@ -188,10 +227,18 @@ ScAudioCtx *sc_audio_open(int32_t sample_rate, int32_t channels, uint32_t min_ri
         return NULL;
     }
 
-    aaudio_result_t res = open_aaudio_stream(ctx, sample_rate, channels, AAUDIO_SHARING_MODE_EXCLUSIVE);
+    aaudio_performance_mode_t aaudio_perf = map_perf_mode(perf_mode);
+    aaudio_result_t res = AAUDIO_ERROR_INVALID_STATE;
+    if (perf_mode == SC_PERF_LOW_LATENCY) {
+        res = open_aaudio_stream(ctx, sample_rate, channels, AAUDIO_SHARING_MODE_EXCLUSIVE, aaudio_perf);
+    }
     if (res != AAUDIO_OK || !ctx->stream) {
         ctx->stream = NULL;
-        res = open_aaudio_stream(ctx, sample_rate, channels, AAUDIO_SHARING_MODE_SHARED);
+        res = open_aaudio_stream(ctx, sample_rate, channels, AAUDIO_SHARING_MODE_SHARED, aaudio_perf);
+    }
+    if ((res != AAUDIO_OK || !ctx->stream) && aaudio_perf != AAUDIO_PERFORMANCE_MODE_NONE) {
+        ctx->stream = NULL;
+        res = open_aaudio_stream(ctx, sample_rate, channels, AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE);
     }
     if (res != AAUDIO_OK || !ctx->stream) {
         free(ctx->ring);
@@ -213,6 +260,11 @@ ScAudioCtx *sc_audio_open(int32_t sample_rate, int32_t channels, uint32_t min_ri
         return NULL;
     }
     return ctx;
+}
+
+ScAudioCtx *sc_audio_open(int32_t sample_rate, int32_t channels, uint32_t min_ring_frames)
+{
+    return sc_audio_open_ex(sample_rate, channels, min_ring_frames, SC_PERF_LOW_LATENCY);
 }
 
 int32_t sc_audio_write_i16(ScAudioCtx *ctx, const int16_t *pcm, int32_t num_frames)

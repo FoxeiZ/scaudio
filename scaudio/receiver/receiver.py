@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import ctypes
 import logging
+import selectors
 import socket
 import threading
 import time
@@ -34,6 +35,11 @@ LOGGER = logging.getLogger("scaudio.receiver")
 _UDP_RCVBUF_BYTES = 2 * 1024 * 1024
 _UDP_POLL_TIMEOUT_S = 0.05
 _MAX_BURST_DRAIN_PACKETS = 128
+_PERF_MODES: dict[str, int] = {
+    "normal": 0,
+    "power-saving": 1,
+    "low-latency": 2,
+}
 
 
 class ScAudioStats(ctypes.Structure):
@@ -110,10 +116,16 @@ class CtypesAAudioBackend:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         channels: int = DEFAULT_CHANNELS,
         min_ring_frames: int = 32768,
+        perf_mode: str = "low-latency",
     ) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
         self._configure_signatures()
-        ctx = self._lib.sc_audio_open(sample_rate, channels, min_ring_frames)
+        self._stats_buf = ScAudioStats()
+        mode_code = _PERF_MODES.get(perf_mode, 2)
+        if hasattr(self._lib, "sc_audio_open_ex"):
+            ctx = self._lib.sc_audio_open_ex(sample_rate, channels, min_ring_frames, mode_code)
+        else:
+            ctx = self._lib.sc_audio_open(sample_rate, channels, min_ring_frames)
         if not ctx:
             msg = f"sc_audio_open failed for rate={sample_rate}, channels={channels}"
             raise RuntimeError(msg)
@@ -121,16 +133,20 @@ class CtypesAAudioBackend:
         stats = self.get_stats()
         sharing = "EXCLUSIVE" if stats.sharing_mode == 0 else "SHARED"
         LOGGER.info(
-            "opened AAudio stream: rate=%d ch=%d burst=%d sharing=%s",
+            "opened AAudio stream: rate=%d ch=%d burst=%d sharing=%s perf=%s",
             stats.actual_sample_rate,
             stats.actual_channels,
             stats.frames_per_burst,
             sharing,
+            perf_mode,
         )
 
     def _configure_signatures(self) -> None:
         self._lib.sc_audio_open.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32]
         self._lib.sc_audio_open.restype = ctypes.c_void_p
+        if hasattr(self._lib, "sc_audio_open_ex"):
+            self._lib.sc_audio_open_ex.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, ctypes.c_int32]
+            self._lib.sc_audio_open_ex.restype = ctypes.c_void_p
 
         self._lib.sc_audio_write_i16.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32]
         self._lib.sc_audio_write_i16.restype = ctypes.c_int32
@@ -152,8 +168,7 @@ class CtypesAAudioBackend:
 
     def write_i16(self, pcm_bytes: bytes, num_frames: int) -> int:
         """Push interleaved int16 PCM bytes into the lock-free ring buffer."""
-        buf = (ctypes.c_char * len(pcm_bytes)).from_buffer_copy(pcm_bytes)
-        return int(self._lib.sc_audio_write_i16(self._ctx, buf, num_frames))
+        return int(self._lib.sc_audio_write_i16(self._ctx, pcm_bytes, num_frames))
 
     def write_zeros(self, num_frames: int) -> int:
         """Push zero-filled frames into the lock-free ring buffer."""
@@ -169,7 +184,7 @@ class CtypesAAudioBackend:
 
     def get_stats(self) -> AudioStatsSnapshot:
         """Snapshot AAudio hardware and ring-buffer counters."""
-        raw = ScAudioStats()
+        raw = self._stats_buf
         self._lib.sc_audio_get_stats(self._ctx, ctypes.byref(raw))
         ring_queued = max(0, int(raw.ring_write_pos) - int(raw.ring_read_pos))
         hw_queued = max(0, int(raw.frames_written) - int(raw.frames_read))
@@ -496,7 +511,9 @@ class ReceiverApp:
             actual_rcvbuf = self._audio_sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
             LOGGER.info("audio UDP SO_RCVBUF=%d bytes", actual_rcvbuf)
         self._audio_sock.bind(("", self._audio_port))
-        self._audio_sock.settimeout(_UDP_POLL_TIMEOUT_S)
+        self._audio_sock.setblocking(False)
+        self._audio_sel: selectors.BaseSelector = selectors.DefaultSelector()
+        self._audio_sel.register(self._audio_sock, selectors.EVENT_READ)
 
         self._ctrl_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._ctrl_sock.bind(("", self._control_port))
@@ -539,6 +556,9 @@ class ReceiverApp:
         if self._ctrl_thread is not None:
             self._ctrl_thread.join(timeout=1.0)
             self._ctrl_thread = None
+        with contextlib.suppress(OSError, KeyError):
+            self._audio_sel.unregister(self._audio_sock)
+        self._audio_sel.close()
         self._audio_sock.close()
         self._ctrl_sock.close()
         self._backend.close()
@@ -546,27 +566,24 @@ class ReceiverApp:
 
     def _poll_audio_packet(self) -> int:
         try:
-            data, addr = self._audio_sock.recvfrom(4096)
-        except (TimeoutError, OSError):
+            ready = self._audio_sel.select(timeout=_UDP_POLL_TIMEOUT_S)
+        except (OSError, ValueError):
+            return 0
+        if not ready:
             return 0
 
         packets: list[tuple[int, int, bytes]] = []
-        self._collect_audio_datagram(data, addr, packets)
-        drained = 1
-
-        # drain any queued burst packets before step_servo evaluates ring depth
-        self._audio_sock.settimeout(0.0)
-        try:
-            while drained < _MAX_BURST_DRAIN_PACKETS and not self._stop_event.is_set():
-                try:
-                    data, addr = self._audio_sock.recvfrom(4096)
-                except (BlockingIOError, TimeoutError, OSError):
+        while len(packets) < _MAX_BURST_DRAIN_PACKETS and not self._stop_event.is_set():
+            try:
+                data, addr = self._audio_sock.recvfrom(4096)
+            except (BlockingIOError, OSError):
+                break
+            self._collect_audio_datagram(data, addr, packets)
+            try:
+                if not self._audio_sel.select(timeout=0.0):
                     break
-                self._collect_audio_datagram(data, addr, packets)
-                drained += 1
-        finally:
-            with contextlib.suppress(OSError):
-                self._audio_sock.settimeout(_UDP_POLL_TIMEOUT_S)
+            except (OSError, ValueError):
+                break
 
         if packets:
             self._servo.on_audio_burst(packets, time.monotonic_ns())
@@ -660,6 +677,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audio-port", type=int, default=DEFAULT_AUDIO_PORT)
     parser.add_argument("--control-port", type=int, default=DEFAULT_CONTROL_PORT)
     parser.add_argument("--buffer-ms", type=float, default=35.0, help="minimum ring buffer target in ms")
+    parser.add_argument(
+        "--perf-mode",
+        choices=tuple(_PERF_MODES),
+        default="low-latency",
+        help="AAudio performance mode (normal/power-saving lower CPU wakeups)",
+    )
     parser.add_argument("--duration", type=float, default=None, help="optional run duration in seconds")
     parser.add_argument(
         "--lib", default=str(Path(__file__).with_name("aaudio_bridge.so")), help="path to aaudio_bridge.so"
@@ -674,7 +697,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     configure_logging(bool(args.verbose))
 
-    backend = CtypesAAudioBackend(Path(str(args.lib)))
+    backend = CtypesAAudioBackend(Path(str(args.lib)), perf_mode=str(args.perf_mode))
     app = ReceiverApp(
         sink_id=str(args.sink_id),
         backend=backend,
