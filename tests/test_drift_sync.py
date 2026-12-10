@@ -421,3 +421,11 @@ def test_receiver_cli_parses_perf_mode() -> None:
     assert parser.parse_args([]).perf_mode == "low-latency"
     assert parser.parse_args(["--perf-mode", "normal"]).perf_mode == "normal"
     assert parser.parse_args(["--perf-mode", "power-saving"]).perf_mode == "power-saving"
+
+
+def test_receiver_stop_is_idempotent() -> None:
+    """Verify calling ReceiverApp.stop() multiple times does not raise ValueError."""
+    backend = FakeAudioBackend()
+    app = ReceiverApp(sink_id="test-rx", backend=backend, audio_port=0, control_port=0)
+    app.stop()
+    app.stop()

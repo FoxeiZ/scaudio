@@ -521,6 +521,7 @@ class ReceiverApp:
 
         self._stop_event = threading.Event()
         self._ctrl_thread: threading.Thread | None = None
+        self._stopped = False
 
     def run(self, duration_s: float | None = None) -> None:
         """Run UDP audio receive loop and periodic PI servo updates."""
@@ -552,11 +553,14 @@ class ReceiverApp:
 
     def stop(self) -> None:
         """Stop threads and release sockets and AAudio stream."""
+        if self._stopped:
+            return
+        self._stopped = True
         self._stop_event.set()
         if self._ctrl_thread is not None:
             self._ctrl_thread.join(timeout=1.0)
             self._ctrl_thread = None
-        with contextlib.suppress(OSError, KeyError):
+        with contextlib.suppress(OSError, KeyError, ValueError):
             self._audio_sel.unregister(self._audio_sock)
         self._audio_sel.close()
         self._audio_sock.close()
